@@ -1,0 +1,207 @@
+You are a senior data-platform engineer. Build the production version of the
+"DataHub Semantic Discovery" system prototyped in `datahub_semantic_search.py`
+on branch `research/datahub-semantic-discovery` of this repo. The architecture
+spec lives at `research_notes/datahub_semantic_spec.md` — read it first.
+
+GOAL
+====
+Ship two components in this repo:
+
+  (A) A Python service `datahub_semantic_ingestor/` that keeps a vector index
+      in sync with DataHub metadata changes in near real time.
+
+  (B) A LangChain tool `datahub_semantic_tool/` that an AI agent can call to
+      discover datasets by natural-language question and receive grounded
+      structured context.
+
+================================================================
+COMPONENT A — Semantic Ingestion Processor
+================================================================
+
+A.1  Run as a long-lived Kafka consumer against DataHub's
+     MetadataChangeLog topic.
+     - Topic: datahub.metadata.change.log  (configurable)
+     - Bootstrap servers, schema registry URL, group id: env vars.
+     - Use confluent-kafka-python with Avro decoder matching DataHub's
+       MCL schema (PEMA-based, see datahub-metadata-events jar).
+     - Filter on entity type == "DATASET" and aspect in
+       {datasetProperties, schemaMetadata, glossaryTerms,
+        institutionalMemory, browsePaths, upstreamLineage, status}.
+
+A.2  For each qualifying event:
+     1. Fetch the full dataset aspect bundle via DataHub GraphQL (below).
+     2. Build the scaffolded document using build_document() semantics
+        from the PoC (Dataset Name, Platform, Owner, Description, Schema
+        as "  - col (type): desc", Glossary Terms, Tags, Upstream Lineage).
+     3. Embed with `text-embedding-3-small` (OpenAI) by default; allow
+        override to `bge-m3` via env. Document the model choice in
+        vector store metadata.
+     4. Upsert into the vector store with id=urn and metadata
+        {urn, name, platform, owner_urn, glossary_urns[], tags[],
+         aspect_version, embedded_at}.
+     5. On OperationType.DELETE or aspect `status` with removed=true,
+        delete the vector by id.
+     6. Idempotency: skip if (urn, aspect_version) was already indexed
+        (track in a small SQLite state table at var/lib/ingestor_state.db).
+
+A.3  Vector store: implement a `VectorStore` Protocol with two backends:
+       - opensearch (default, index=datahub_semantic_v1, knn_vector engine
+         nmslib, space_type=cosinesimil, dim=1536).
+       - pgvector (alternative, table datahub_semantic(urn text pk,
+         embedding vector(1536), metadata jsonb)).
+     Selection via env VECTOR_BACKEND.
+
+A.4  Backfill mode: `python -m datahub_semantic_ingestor.backfill`
+     cursor-paginates through `/openapi/v2/datasets` (page size 100),
+     fetches each via GraphQL, indexes. Make it resumable via the same
+     SQLite state table.
+
+A.5  Health: expose /healthz, /metrics (Prometheus: events_consumed_total,
+     embed_errors_total, index_lag_seconds, last_processed_offset).
+
+A.6  Tests: unit test build_document(), test the consumer against an
+     in-memory Kafka mock (or `faust`/`confluent_kafka` testing utils),
+     test vector upsert/delete with a fake VectorStore.
+
+================================================================
+COMPONENT B — LangChain Tool
+================================================================
+
+B.1  Implement `DatahubSemanticSearchTool` (BaseTool subclass) with:
+
+       name: "search_datahub"
+       description: |
+         Search DataHub for datasets matching a natural-language question.
+         Returns ranked datasets with full schema, glossary, tags, and
+         upstream lineage. Use this when the user asks about data that
+         exists in the data warehouse / lakehouse. Do NOT use it for
+         asking about schema of a dataset you already know the URN of —
+         use fetch_datahub_dataset instead.
+
+       args_schema (pydantic):
+         query: str          # NL question; will be embedded
+         platform: Optional[str] = None        # e.g. "snowflake"
+         glossary_urn: Optional[str] = None    # urn:li:glossaryNode:...
+         tags: Optional[List[str]] = None
+         top_k: int = 5
+         include_columns: bool = True
+
+B.2  Tool behavior:
+     1. Embed query (same model as Component A).
+     2. kNN search with filters (platform, glossary_urn, tags).
+     3. For each returned URN, fetch full aspect bundle via GraphQL.
+     4. Return a JSON list of objects:
+        {urn, name, platform, description, score, schema:[{name,type,
+         description}], glossary_terms:[...], tags:[...],
+         upstream_lineage:[{urn,name,platform}], institutional_memory:
+         [{url,description}]}
+     5. Truncate to top_k. If include_columns=False, omit schema.
+
+B.3  Also implement `FetchDatahubDatasetTool` (BaseTool) for the case
+     where the agent already has a URN and wants full context. Same
+     GraphQL query, no embedding.
+
+B.4  Configuration via env:
+       DATAHUB_GMS_URL           e.g. http://datahub-gms:8080
+       DATAHUB_TOKEN             (optional bearer)
+       OPENAI_API_KEY            (or LOCAL_EMBEDDER=bge-m3 + HF_HOME)
+       VECTOR_BACKEND            opensearch | pgvector
+       OPENSEARCH_URL
+       POSTGRES_DSN              (if pgvector)
+
+================================================================
+DATAHUB GRAPHQL QUERY (use for both components)
+================================================================
+
+query DatasetFullContext($urn: String!) {
+  dataset(urn: $urn) {
+    urn
+    name
+    description
+    platform { name }
+    properties { ... on StringMap { entries } }
+    schemaMetadata {
+      name
+      fields {
+        fieldPath
+        type
+        nativeType
+        nullable
+        description
+      }
+    }
+    glossaryTerms {
+      terms {
+        term {
+          urn
+          properties { name description }
+          glossaryNode { properties { name } }
+        }
+      }
+    }
+    tags {
+      tags {
+        tag {
+          urn
+          properties { name }
+        }
+      }
+    }
+    upstreamLineage {
+      upstreams {
+        dataset { urn name platform { name } }
+        type
+        auditStamp { time actor }
+      }
+    }
+    institutionalMemory {
+      elements { url description actor { urn } }
+    }
+    browsePathV2 { path { name } }
+    ownership {
+      owners {
+        owner { urn ... on CorpUser { properties { displayName } } }
+        type
+      }
+    }
+  }
+}
+
+For LISTING in backfill mode use the REST endpoint:
+  GET {GMS}/openapi/v2/datasets?start=0&count=100&sortField=urn&sortOrder=ASC
+and follow cursors. Each item provides the URN; then issue the GraphQL
+query above per URN (batch 10 concurrent with asyncio + httpx).
+
+================================================================
+ACCEPTANCE CRITERIA
+================================================================
+- Repo layout:
+    datahub_semantic_ingestor/
+      __init__.py
+      consumer.py
+      document_builder.py
+      embeddings.py
+      vectorstore/{base,opensearch,pgvector}.py
+      graphql_client.py
+      backfill.py
+      state.py
+      __main__.py
+      tests/
+    datahub_semantic_tool/
+      __init__.py
+      tools.py
+      config.py
+      tests/
+    pyproject.toml
+    docker/Dockerfile.ingestor
+    docker/docker-compose.yaml  # datahub-gms mock + opensearch + ingestor
+- `pytest` passes with ≥80% coverage on document_builder, vectorstore,
+  and tool modules.
+- README.md updated with quickstart (docker compose up), env table, and
+  a worked example query.
+- Use `ruff` + `black` + `mypy --strict`.
+- Embedding model name persisted in vector store metadata; provide a
+  `reindex.py` migration path for model swaps.
+
+Deliver one PR per component against `main`, then tag the merge commit
+`semantic-discovery-v0.1`.
